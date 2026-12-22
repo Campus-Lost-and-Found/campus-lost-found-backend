@@ -1,23 +1,39 @@
-import os, re, sqlite3, secrets, hashlib, uuid, time
+import os, re, secrets, hashlib, uuid, time
+from dotenv import load_dotenv
+import psycopg
+from psycopg.rows import dict_row
+from supabase import create_client
 from fastapi import FastAPI, Depends, HTTPException, Header, UploadFile, File
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+
+load_dotenv()
 
 DOMAIN = os.getenv("UNI_DOMAIN", "imsciences.edu.pk")
 ADMINS = [e.strip() for e in os.getenv("ADMIN_EMAILS", "").lower().split(",") if e.strip()]
-BASE = os.path.dirname(os.path.abspath(__file__))
-DB = os.getenv("DB_PATH", os.path.join(BASE, "lostfound.db"))
-UPLOADS = os.path.join(BASE, "uploads")
-os.makedirs(UPLOADS, exist_ok=True)
+
+DATABASE_URL = os.getenv("DATABASE_URL")
+SUPABASE_URL = os.getenv("SUPABASE_URL")
+SUPABASE_KEY = os.getenv("SUPABASE_KEY")
+
+if not DATABASE_URL or not SUPABASE_URL or not SUPABASE_KEY:
+    raise RuntimeError("Missing Supabase environment variables")
+
+supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 def q(sql, *a):
-    con = sqlite3.connect(DB); con.row_factory = sqlite3.Row
-    try:
-        with con:
-            cur = con.execute(sql, a)
-            return [dict(r) for r in cur.fetchall()] if cur.description else cur.lastrowid
-    finally:
-        con.close()
+    sql = sql.replace("?", "%s")
+
+    with psycopg.connect(DATABASE_URL, row_factory=dict_row) as con:
+        with con.cursor() as cur:
+            cur.execute(sql, a)
+
+            if cur.description:
+                rows = cur.fetchall()
+                if "RETURNING id" in sql.upper():
+                    return rows[0]["id"]
+                return [dict(r) for r in rows]
+
+            return None
 
 hits = {}
 def limit(key, n=10, window=600):  # simple in-memory brute-force protection
@@ -25,24 +41,10 @@ def limit(key, n=10, window=600):  # simple in-memory brute-force protection
     if len(h) >= n: fail("Too many attempts. Try again in a few minutes", 429)
     hits[key] = h + [now]
 
-for s in [
- "users(id INTEGER PRIMARY KEY,email TEXT UNIQUE,name TEXT,pw TEXT,code TEXT,tries INT DEFAULT 0,verified INT DEFAULT 0,token TEXT)",
- "reports(id INTEGER PRIMARY KEY,user_id INT,kind TEXT,title TEXT,description TEXT,category TEXT,location TEXT,date TEXT,photo TEXT,status TEXT DEFAULT 'open',hidden INT DEFAULT 0)",
- "messages(id INTEGER PRIMARY KEY,report_id INT,sender INT,receiver INT,body TEXT,at REAL)",
- "notes(id INTEGER PRIMARY KEY,user_id INT,text TEXT,report_id INT,peer_id INT,at REAL)",
- "history(id INTEGER PRIMARY KEY,report_id INT,user_id INT,status TEXT,note TEXT,at REAL)"]:
-    q("CREATE TABLE IF NOT EXISTS " + s)
 
 app = FastAPI(title="Campus Lost & Found")
 from fastapi.middleware.cors import CORSMiddleware
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
-for s in ["likes(report_id INT,user_id INT,UNIQUE(report_id,user_id))",
-          "comments(id INTEGER PRIMARY KEY,report_id INT,user_id INT,body TEXT)"]:
-    q("CREATE TABLE IF NOT EXISTS " + s)
-for alter in ["ALTER TABLE reports ADD COLUMN created REAL DEFAULT 0", "ALTER TABLE users ADD COLUMN token_at REAL DEFAULT 0"]:
-    try: q(alter)
-    except sqlite3.OperationalError: pass
-app.mount("/uploads", StaticFiles(directory=UPLOADS), name="uploads")
 
 def fail(msg, code=400): raise HTTPException(code, msg)
 def hashpw(p, salt=None):
@@ -60,16 +62,37 @@ class Register(BaseModel):
 class Verify(BaseModel): email: str; code: str
 class Login(BaseModel): email: str = Field(max_length=120); password: str = Field(max_length=128)
 
+
 @app.post("/register")
 def register(b: Register):
     email = b.email.strip().lower()
+    name = b.name.strip()
+    password = b.password
+
     limit("reg:" + email, 5)
-    if not re.fullmatch(r"[^@\s]+@" + re.escape(DOMAIN), email): fail(f"Use your @{DOMAIN} email")
-    if q("SELECT 1 FROM users WHERE email=? AND verified=1", email): fail("Account already exists")
+
+    if not re.fullmatch(r"[^@\s]+@" + re.escape(DOMAIN), email):
+        fail(f"Use your @{DOMAIN} email")
+
+    if q("SELECT 1 FROM users WHERE email=? AND verified=1", email):
+        fail("Account already exists")
+
     code = f"{secrets.randbelow(10**6):06}"
-    q("INSERT OR REPLACE INTO users(email,name,pw,code) VALUES(?,?,?,?)", email, b.name, hashpw(b.password), code)
-    print(f"VERIFICATION CODE for {email}: {code}", flush=True)  # replace with email sending
+
+    q("""INSERT INTO users(email,name,pw,code)
+     VALUES(?,?,?,?)
+     ON CONFLICT (email) DO UPDATE SET
+     name=EXCLUDED.name,
+     pw=EXCLUDED.pw,
+     code=EXCLUDED.code,
+     tries=0,
+     verified=0,
+     token=NULL,
+     token_at=0""", email, name, hashpw(password), code)
+
+    print(f"VERIFICATION CODE for {email}: {code}", flush=True)
     return {"ok": True}
+
 
 @app.post("/verify")
 def verify(b: Verify):
@@ -95,8 +118,7 @@ class Report(BaseModel):
     kind: str = Field(pattern="^(lost|found)$")
     title: str = Field(min_length=3, max_length=100); description: str = Field(min_length=5, max_length=2000)
     category: str = Field(pattern="^(ID Card|Wallet|Keys|Book|Electronics|Bags|Other)$"); location: str = Field(min_length=2, max_length=100)
-    date: str = Field(pattern=r"^\d{4}-\d\d-\d\d$"); photo: str = Field("", pattern=r"^(/uploads/[0-9a-f]{32}\.(jpg|png))?$")
-
+    date: str = Field(pattern=r"^\d{4}-\d\d-\d\d$"); photo: str = Field("", max_length=500)
 def words(r): return {w for w in re.findall(r"\w{3,}", (r["title"] + " " + r["description"]).lower())} - {"the","and","with","lost","found","near"}
 def score(a, b):
     common = len(words(a) & words(b))
@@ -129,7 +151,7 @@ def like(rid: int, u=Depends(me)):
     get(rid, u)
     if q("SELECT 1 FROM likes WHERE report_id=? AND user_id=?", rid, u["id"]):
         q("DELETE FROM likes WHERE report_id=? AND user_id=?", rid, u["id"])
-    else: q("INSERT OR IGNORE INTO likes VALUES(?,?)", rid, u["id"])
+    else: q("INSERT INTO likes(report_id,user_id) VALUES(?,?) ON CONFLICT (report_id,user_id) DO NOTHING", rid, u["id"])
     return {"ok": True}
 
 def get(rid, u):
@@ -140,11 +162,25 @@ def get(rid, u):
 @app.post("/photos")
 async def photo(file: UploadFile = File(...), u=Depends(me)):
     data = await file.read(5_000_001)
+
     ext = "jpg" if data[:3] == b"\xff\xd8\xff" else "png" if data[:4] == b"\x89PNG" else None
-    if not ext or len(data) > 5_000_000: fail("Photo must be JPG or PNG under 5 MB")
+
+    if not ext or len(data) > 5_000_000:
+        fail("Photo must be JPG or PNG under 5 MB")
+
     name = f"{uuid.uuid4().hex}.{ext}"
-    with open(os.path.join(UPLOADS, name), "wb") as f: f.write(data)
-    return {"photo": "/uploads/" + name}
+
+    supabase.storage.from_("lost-found-photos").upload(
+        name,
+        data,
+        {
+            "content-type": "image/jpeg" if ext == "jpg" else "image/png"
+        }
+    )
+
+    photo_url = supabase.storage.from_("lost-found-photos").get_public_url(name)
+
+    return {"photo": photo_url}
 
 @app.post("/reports")
 def create(b: Report, u=Depends(me)):
@@ -153,7 +189,7 @@ def create(b: Report, u=Depends(me)):
     if q("SELECT 1 FROM reports WHERE user_id=? AND kind=? AND title=? AND date=? AND status='open'", u["id"], b.kind, b.title, b.date):
         fail("You already posted this report")
     d = {**b.model_dump(), "created": time.time()}
-    rid = q(f"INSERT INTO reports(user_id,{','.join(d)}) VALUES(?{',?' * len(d)})", u["id"], *d.values())
+    rid = q(f"INSERT INTO reports(user_id,{','.join(d)}) VALUES(?{',?' * len(d)}) RETURNING id", u["id"], *d.values())
     for m in matches(get(rid, u)):
         notify(m["user_id"], f"Possible match for '{m['title']}'", rid)
         notify(u["id"], f"Possible match for '{b.title}'", m["id"])
@@ -161,7 +197,7 @@ def create(b: Report, u=Depends(me)):
 
 @app.get("/reports")
 def search(text: str = "", kind: str = "", category: str = "", location: str = "", start: str = "", end: str = "", mine: int = 0, u=Depends(me)):
-    sql, args = "SELECT * FROM reports WHERE (hidden=0 OR ?)", [u["admin"]]
+    sql, args = "SELECT * FROM reports WHERE (hidden=0 OR ?=1)", [int(u["admin"])]
     for cond, val in [("(title || ' ' || description) LIKE ?", text and f"%{text}%"), ("kind=?", kind), ("category=?", category),
                       ("location LIKE ?", location and f"%{location}%"), ("date>=?", start), ("date<=?", end), ("user_id=?", u["id"] if mine else 0)]:
         if val: sql += " AND " + cond; args.append(val)

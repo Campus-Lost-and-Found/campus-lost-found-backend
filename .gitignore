@@ -4,3 +4,6 @@ lostfound.db
 uploads/
 .venv/
 venv/
+.env
+__pycache__/
+*.pyc
